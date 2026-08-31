@@ -1,10 +1,48 @@
+# pyrefly: ignore [missing-import]
 import typer
+from typer import rich_utils as _rich_utils
+from rich.panel import Panel as _Panel
+from rich.table import Table as _Table
 from core.config_loader import load_settings
 from core import log
 from core.engine import Engine
 from core.logger import setup_logger
 
-app = typer.Typer()
+app = typer.Typer(
+    add_completion=False,            # hide --install-completion / --show-completion
+    rich_markup_mode="rich",
+)
+
+# --- Boxed "Examples" panel on the top-level `dlh.py --help` -------------------
+# Typer's `epilog` only renders as loose text, so to get a bordered panel that
+# matches the Commands/Options boxes we render one ourselves by wrapping Typer's
+# own rich help renderer. Gated to the root help (ctx.parent is None) so it does
+# not appear on `scan --help` / `config --help`.
+_HELP_EXAMPLES = [
+    ("python dlh.py scan app.apk", "Basic scan"),
+    ("python dlh.py scan app.apk --generate-exploit", "Scan + PoC"),
+    ("python dlh.py scan app.apk --scan-libraries", "Library Hunter"),
+    ('python dlh.py -r "sql_injection,webview_xss" scan app.apk', "Specific rules"),
+    ("python dlh.py --list-rules", "List all rules"),
+]
+
+_orig_rich_format_help = _rich_utils.rich_format_help
+
+
+def _rich_format_help_with_examples(*, obj, ctx, markup_mode):
+    _orig_rich_format_help(obj=obj, ctx=ctx, markup_mode=markup_mode)
+    if ctx.parent is None:  # top-level help only
+        console = _rich_utils._get_rich_console()
+        table = _Table(box=None, show_header=False, pad_edge=False, expand=False)
+        table.add_column(style="cyan", no_wrap=True)
+        table.add_column(style="dim")
+        for cmd, desc in _HELP_EXAMPLES:
+            table.add_row(cmd, desc)
+        console.print(_Panel(table, title="Examples", title_align="left", border_style="cyan"))
+        console.print("  Docs: https://github.com/roomkangali/droid-llm-hunter", style="dim")
+
+
+_rich_utils.rich_format_help = _rich_format_help_with_examples
 
 def list_rules_callback(value: bool):
     if value:
@@ -15,12 +53,12 @@ def list_rules_callback(value: bool):
         raise typer.Exit()
 
 @app.callback(invoke_without_command=True)
-def main(ctx: typer.Context, 
-         verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging."),
-         output: str = typer.Option(None, "--output", "-o", help="Output file for the scan results."),
-         no_decompile: bool = typer.Option(False, "--no-decompile", help="Skip the decompilation step."),
-         rules: str = typer.Option(None, "--rules", "-r", help="Comma-separated list of rules to run."),
-         profile: str = typer.Option(None, "--profile", "-p", help="Configuration profile to use."),
+def main(ctx: typer.Context,
+         verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging.", rich_help_panel="Scan Options"),
+         output: str = typer.Option(None, "--output", "-o", help="Output file for the scan results.", rich_help_panel="Scan Options"),
+         no_decompile: bool = typer.Option(False, "--no-decompile", help="Skip the decompilation step.", rich_help_panel="Scan Options"),
+         rules: str = typer.Option(None, "--rules", "-r", help="Comma-separated list of rules to run.", rich_help_panel="Scan Options"),
+         profile: str = typer.Option(None, "--profile", "-p", help="Configuration profile to use.", rich_help_panel="Scan Options"),
          list_rules: bool = typer.Option(False, "--list-rules", help="List all available rules and exit.", callback=list_rules_callback, is_eager=True)):
     """
     Droid-LLM-Hunter: A tool to scan for vulnerabilities in Android applications.
@@ -35,6 +73,7 @@ def main(ctx: typer.Context,
              log.warning("banner.txt not found.")
         except Exception as e:
              log.debug(f"Could not load banner: {e}")
+        print("Run 'python dlh.py --help' to get started.\n")
 
     setup_logger(verbose)
     ctx.meta["output"] = output
@@ -42,10 +81,12 @@ def main(ctx: typer.Context,
     ctx.meta["rules"] = rules
     ctx.meta["profile"] = profile
 
-@app.command()
-def scan(ctx: typer.Context, 
+@app.command(no_args_is_help=True)
+def scan(ctx: typer.Context,
          apk_path: str = typer.Argument(..., help="Path to the APK file to analyze."),
-         generate_exploit: bool = typer.Option(False, "--generate-exploit", help="Generate PoC scripts for detected vulnerabilities.")):
+         generate_exploit: bool = typer.Option(False, "--generate-exploit", help="Generate PoC scripts for detected vulnerabilities."),
+         scan_libraries: bool = typer.Option(False, "--scan-libraries", help="Include 3rd party libraries in scan scope (e.g. androidx, google, okhttp)."),
+         no_cache: bool = typer.Option(False, "--no-cache", help="Disable the LLM response cache (force fresh calls, no resume).")):
     """
     Scan an APK file for vulnerabilities.
     """
@@ -59,14 +100,23 @@ def scan(ctx: typer.Context,
         
         if generate_exploit:
             settings.analysis.generate_exploit = True
-            
+        
+        if scan_libraries:
+            settings.analysis.scan_libraries = True
+            log.info("Library Hunter Mode: ENABLED 📚")
+
+        if no_cache:
+            settings.analysis.use_cache = False
+            log.info("Response cache: DISABLED (--no-cache)")
+
         log.info("Configuration loaded successfully.")
         engine = Engine(settings)
         engine.run(apk_path, output, no_decompile, rules)
     except Exception as e:
         log.error(f"An error occurred during the scan: {e}")
+        raise typer.Exit(code=1)
 
-config_app = typer.Typer(help="Manage the configuration of Droid-LLM-Hunter.")
+config_app = typer.Typer(help="Manage the configuration of Droid-LLM-Hunter.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 
 @config_app.command("provider")
@@ -77,16 +127,16 @@ def set_provider(provider: str = typer.Argument(None, help="The LLM provider to 
     import yaml
     try:
         with open("config/settings.yaml", "r") as f:
-            settings = yaml.safe_load(f)
+            settings = yaml.safe_load(f) or {}
     except FileNotFoundError:
-        settings = {"llm": {}}
-    
+        settings = {}
+
     if provider is None:
         current_provider = settings.get("llm", {}).get("provider")
         print(f"Current LLM provider: {current_provider}")
         return
 
-    settings["llm"]["provider"] = provider
+    settings.setdefault("llm", {})["provider"] = provider
     
     with open("config/settings.yaml", "w") as f:
         yaml.dump(settings, f)
@@ -101,27 +151,31 @@ def set_model(model: str = typer.Argument(None, help="The LLM model to use.")):
     import yaml
     try:
         with open("config/settings.yaml", "r") as f:
-            settings = yaml.safe_load(f)
+            settings = yaml.safe_load(f) or {}
     except FileNotFoundError:
-        settings = {"llm": {}}
+        settings = {}
 
     provider = settings.get("llm", {}).get("provider")
+
+    # Map provider name -> settings key
+    provider_model_key = {
+        "ollama": "model",
+        "gemini": "gemini_model",
+        "groq": "groq_model",
+        "openai": "openai_model",
+        "anthropic": "anthropic_model",
+        "openrouter": "openrouter_model",
+        "router9": "router9_model",
+        "codex": "codex_model",
+    }
     
     if model is None:
         # Show current model
         if not provider:
             print("LLM provider is not set.")
         else:
-            current_model = None
-            if provider == "ollama":
-                current_model = settings["llm"].get("model")
-            elif provider == "gemini":
-                current_model = settings["llm"].get("gemini_model")
-            elif provider == "groq":
-                current_model = settings["llm"].get("groq_model")
-            elif provider == "openai":
-                current_model = settings["llm"].get("openai_model")
-            
+            key = provider_model_key.get(provider)
+            current_model = settings["llm"].get(key) if key else None
             print(f"Current LLM model for {provider}: {current_model}")
         return
 
@@ -129,18 +183,16 @@ def set_model(model: str = typer.Argument(None, help="The LLM model to use.")):
         print("Please set the LLM provider first using 'config provider <provider>'")
         raise typer.Exit()
 
-    if provider == "ollama":
-        settings["llm"]["model"] = model
-    elif provider == "gemini":
-        settings["llm"]["gemini_model"] = model
-    elif provider == "groq":
-        settings["llm"]["groq_model"] = model
-    elif provider == "openai":
-        settings["llm"]["openai_model"] = model
-        
+    key = provider_model_key.get(provider)
+    if not key:
+        print(f"Unknown provider '{provider}'. Supported: {', '.join(provider_model_key.keys())}")
+        raise typer.Exit()
+
+    settings.setdefault("llm", {})[key] = model
+
     with open("config/settings.yaml", "w") as f:
         yaml.dump(settings, f)
-        
+
     print(f"LLM model for {provider} set to: {model}")
 
 @config_app.command("rules")
@@ -340,11 +392,11 @@ def config_wizard():
     
     print("Welcome to the Droid LLM Hunter configuration wizard!")
     
-    provider = typer.prompt("Select LLM provider (ollama, gemini, groq, openai)")
+    provider = typer.prompt("Select LLM provider (ollama, gemini, groq, openai, anthropic, openrouter, router9, codex)")
     
     if provider == "ollama":
         model = typer.prompt("Enter Ollama model name")
-        ollama_url = typer.prompt("Enter Ollama URL")
+        ollama_url = typer.prompt("Enter Ollama URL", default="http://localhost:11434")
         settings = {
             "llm": {
                 "provider": provider,
@@ -353,17 +405,17 @@ def config_wizard():
             }
         }
     elif provider == "gemini":
-        gemini_model = typer.prompt("Enter Gemini model name")
-        api_key = typer.prompt("Enter Gemini API key")
+        gemini_model = typer.prompt("Enter Gemini model name", default="gemini-2.5-flash")
+        gemini_api_key = typer.prompt("Enter Gemini API key")
         settings = {
             "llm": {
                 "provider": provider,
                 "gemini_model": gemini_model,
-                "api_key": api_key
+                "gemini_api_key": gemini_api_key
             }
         }
     elif provider == "groq":
-        groq_model = typer.prompt("Enter Groq model name")
+        groq_model = typer.prompt("Enter Groq model name", default="llama-3.1-8b-instant")
         groq_api_key = typer.prompt("Enter Groq API key")
         settings = {
             "llm": {
@@ -373,7 +425,7 @@ def config_wizard():
             }
         }
     elif provider == "openai":
-        openai_model = typer.prompt("Enter OpenAI model name")
+        openai_model = typer.prompt("Enter OpenAI model name", default="gpt-4-turbo")
         openai_api_key = typer.prompt("Enter OpenAI API key")
         settings = {
             "llm": {
@@ -382,17 +434,69 @@ def config_wizard():
                 "openai_api_key": openai_api_key
             }
         }
+    elif provider == "anthropic":
+        anthropic_model = typer.prompt("Enter Anthropic model name", default="claude-opus-4-6")
+        anthropic_api_key = typer.prompt("Enter Anthropic API key")
+        settings = {
+            "llm": {
+                "provider": provider,
+                "anthropic_model": anthropic_model,
+                "anthropic_api_key": anthropic_api_key
+            }
+        }
+    elif provider == "openrouter":
+        openrouter_model = typer.prompt("Enter OpenRouter model name", default="google/gemini-2.5-flash")
+        openrouter_api_key = typer.prompt("Enter OpenRouter API key")
+        settings = {
+            "llm": {
+                "provider": provider,
+                "openrouter_model": openrouter_model,
+                "openrouter_api_key": openrouter_api_key
+            }
+        }
+    elif provider == "router9":
+        router9_model = typer.prompt("Enter 9Router model name (e.g. gc/gemini-2.5-pro)")
+        router9_api_key = typer.prompt("Enter 9Router API key")
+        router9_base_url = typer.prompt(
+            "Enter 9Router base URL",
+            default="http://localhost:20128/v1/chat/completions"
+        )
+        settings = {
+            "llm": {
+                "provider": provider,
+                "router9_model": router9_model,
+                "router9_api_key": router9_api_key,
+                "router9_base_url": router9_base_url
+            }
+        }
+    elif provider == "codex":
+        # No API key prompt: Codex CLI authenticates itself via `codex login`.
+        codex_model = typer.prompt(
+            "Enter Codex model name (blank = use ~/.codex/config.toml default)",
+            default="", show_default=False
+        )
+        codex_cli_path = typer.prompt("Path to Codex CLI binary", default="codex")
+        settings = {
+            "llm": {
+                "provider": provider,
+                "codex_model": codex_model or None,
+                "codex_cli_path": codex_cli_path
+            }
+        }
     else:
-        print("Invalid provider selected.")
+        print(f"Invalid provider '{provider}'. Choose from: ollama, gemini, groq, openai, anthropic, openrouter, router9, codex")
         raise typer.Exit()
 
     try:
         with open("config/settings.yaml", "r") as f:
-            existing_settings = yaml.safe_load(f)
+            existing_settings = yaml.safe_load(f) or {}
     except FileNotFoundError:
         existing_settings = {}
 
-    existing_settings.update(settings)
+    # Deep merge: only update 'llm' key, preserve other settings
+    if "llm" not in existing_settings:
+        existing_settings["llm"] = {}
+    existing_settings["llm"].update(settings["llm"])
 
     with open("config/settings.yaml", "w") as f:
         yaml.dump(existing_settings, f)
@@ -428,12 +532,26 @@ def create_profile(name: str):
         
     print(f"Creating new profile: {name}")
     
-    # Run the wizard to create the new profile
+    import shutil
+
+    # Backup existing settings.yaml so we can restore it after wizard
+    backup_path = "config/settings.yaml.bak"
+    has_backup = False
+    if os.path.exists("config/settings.yaml"):
+        shutil.copy("config/settings.yaml", backup_path)
+        has_backup = True
+
+    # Run the wizard — it writes to settings.yaml
     config_wizard()
     
-    # move the settings to the profile file
-    os.rename("config/settings.yaml", profile_path)
-    
+    # Copy wizard output to the new profile file
+    shutil.copy("config/settings.yaml", profile_path)
+
+    # Restore the original settings.yaml from backup
+    if has_backup:
+        shutil.copy(backup_path, "config/settings.yaml")
+        os.remove(backup_path)
+
     print(f"Profile '{name}' created successfully.")
 
 @profile_app.command("list")
@@ -494,10 +612,12 @@ def delete_profile(name: str):
     print(f"Profile '{name}' deleted successfully.")
 
 
+# NOTE: list-rules is exposed via --list-rules flag on the root command (see list_rules_callback).
+# A subcommand alias is kept below for discoverability and backward compatibility.
 @app.command("list-rules")
-def list_rules():
+def list_rules_cmd():
     """
-    List all available rules.
+    List all available rules. (Alias: dlh --list-rules)
     """
     from core.config_loader import RulesSettings
     print("Available rules:")
